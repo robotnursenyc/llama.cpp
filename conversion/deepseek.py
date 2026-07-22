@@ -475,6 +475,7 @@ class DeepseekV32Model(DeepseekV2Model):
 @ModelBase.register("DeepseekV4ForCausalLM")
 class DeepseekV4Model(TextModel):
     model_arch = gguf.MODEL_ARCH.DEEPSEEK4
+    supports_mtp_export = True
     _skipped_mtp_tensors = 0
 
     def __init__(self, *args, **kwargs):
@@ -486,8 +487,19 @@ class DeepseekV4Model(TextModel):
         for key, value in raw_hparams.items():
             self.hparams.setdefault(key, value)
 
-        self.block_count = self.hparams["num_hidden_layers"]
+        self._trunk_blocks = self.hparams["num_hidden_layers"]
+        # index of the first appended MTP/NextN block (== trunk block count)
+        self._mtp_block = self._trunk_blocks
+        self._mtp_num = 0 if self.no_mtp else int(self.hparams.get("num_nextn_predict_layers", 0) or 0)
+        # block_count metadata includes the appended MTP block(s) (matches qwen NextN convention)
+        self.block_count = self._trunk_blocks + self._mtp_num
         self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+
+        if self.mtp_only:
+            # export only the MTP head: drop trunk tensors up front (their shards may be absent)
+            self.model_tensors = {
+                name: gen for name, gen in self.model_tensors.items() if name.startswith("mtp.")
+            }
 
         self._dsv4_fp8_dequantized: set[str] = set()
         self._dsv4_bf16_tensors: set[str] = set()
@@ -508,8 +520,12 @@ class DeepseekV4Model(TextModel):
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
         name, _ = item
         if name.startswith("mtp."):
-            cls._skipped_mtp_tensors += 1
-            return None
+            if cls.no_mtp:
+                cls._skipped_mtp_tensors += 1
+                return None
+            return item  # keep the MTP head for export
+        if cls.mtp_only:
+            return None  # only the MTP head is exported
         return super().filter_tensors(item)
 
     @staticmethod
@@ -559,12 +575,20 @@ class DeepseekV4Model(TextModel):
 
         self.gguf_writer.add_attention_output_group_count(hparams["o_groups"])
         self.gguf_writer.add_attention_output_lora_rank(hparams["o_lora_rank"])
-        self.gguf_writer.add_attention_compress_ratios(hparams["compress_ratios"])
+        # the appended MTP block uses raw (uncompressed) attention -> ratio 0;
+        # the source config usually already includes the MTP entry, so pad only if short
+        compress_ratios = list(hparams["compress_ratios"])
+        while len(compress_ratios) < self.block_count:
+            compress_ratios.append(0)
+        self.gguf_writer.add_attention_compress_ratios(compress_ratios)
         self.gguf_writer.add_attention_compress_rope_freq_base(hparams["compress_rope_theta"])
         self.gguf_writer.add_hyper_connection_count(hparams["hc_mult"])
         self.gguf_writer.add_hyper_connection_sinkhorn_iterations(hparams["hc_sinkhorn_iters"])
         self.gguf_writer.add_hyper_connection_epsilon(hparams["hc_eps"])
         self.gguf_writer.add_hash_layer_count(hparams["num_hash_layers"])
+
+        if self._mtp_num > 0:
+            self.gguf_writer.add_nextn_predict_layers(self._mtp_num)
 
     def dequant_model(self):
         fp8_dtypes = self._float8_dtypes()
@@ -621,14 +645,15 @@ class DeepseekV4Model(TextModel):
         raw = torch.cat((scale_u8.unsqueeze(-1), qs.to(torch.uint8)), dim=-1)
         return raw.reshape(out_features, n_blocks * 17).cpu().numpy()
 
-    def _write_mxfp4_expert_tensor(self, bid: int, proj: str, tensor_key: gguf.MODEL_TENSOR) -> list[str]:
+    def _write_mxfp4_expert_tensor(self, bid: int, proj: str, tensor_key: gguf.MODEL_TENSOR, src_prefix: str | None = None) -> list[str]:
         n_experts = self.hparams["n_routed_experts"]
         data: np.ndarray | None = None
         consumed: list[str] = []
+        prefix = src_prefix if src_prefix is not None else f"layers.{bid}"
 
         for eid in range(n_experts):
-            weight_name = f"layers.{bid}.ffn.experts.{eid}.{proj}.weight"
-            scale_name = f"layers.{bid}.ffn.experts.{eid}.{proj}.scale"
+            weight_name = f"{prefix}.ffn.experts.{eid}.{proj}.weight"
+            scale_name = f"{prefix}.ffn.experts.{eid}.{proj}.scale"
             if weight_name not in self.model_tensors or scale_name not in self.model_tensors:
                 raise KeyError(f"Missing routed expert tensors for {weight_name}")
 
@@ -669,11 +694,21 @@ class DeepseekV4Model(TextModel):
         if self._dsv4_mxfp4_generated:
             return ()
 
-        consumed: list[str] = self._write_hash_routing_tensors()
-        for bid in range(self.block_count):
-            consumed.extend(self._write_mxfp4_expert_tensor(bid, "w1", gguf.MODEL_TENSOR.FFN_GATE_EXP))
-            consumed.extend(self._write_mxfp4_expert_tensor(bid, "w2", gguf.MODEL_TENSOR.FFN_DOWN_EXP))
-            consumed.extend(self._write_mxfp4_expert_tensor(bid, "w3", gguf.MODEL_TENSOR.FFN_UP_EXP))
+        consumed: list[str] = []
+        if not self.mtp_only:
+            consumed += self._write_hash_routing_tensors()
+            for bid in range(self._trunk_blocks):
+                consumed.extend(self._write_mxfp4_expert_tensor(bid, "w1", gguf.MODEL_TENSOR.FFN_GATE_EXP))
+                consumed.extend(self._write_mxfp4_expert_tensor(bid, "w2", gguf.MODEL_TENSOR.FFN_DOWN_EXP))
+                consumed.extend(self._write_mxfp4_expert_tensor(bid, "w3", gguf.MODEL_TENSOR.FFN_UP_EXP))
+
+        # appended MTP/NextN block(s): repack their routed experts to MXFP4 too
+        for midx in range(self._mtp_num):
+            bid = self._mtp_block + midx
+            prefix = f"mtp.{midx}"
+            consumed.extend(self._write_mxfp4_expert_tensor(bid, "w1", gguf.MODEL_TENSOR.FFN_GATE_EXP, prefix))
+            consumed.extend(self._write_mxfp4_expert_tensor(bid, "w2", gguf.MODEL_TENSOR.FFN_DOWN_EXP, prefix))
+            consumed.extend(self._write_mxfp4_expert_tensor(bid, "w3", gguf.MODEL_TENSOR.FFN_UP_EXP, prefix))
 
         for name in consumed:
             del self.model_tensors[name]
@@ -749,6 +784,9 @@ class DeepseekV4Model(TextModel):
         raise ValueError(f"Unsupported DeepSeek-V4 tensor {name!r}")
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.startswith("mtp."):
+            return self._modify_mtp_tensor(data_torch, name)
+
         if re.match(r"layers\.\d+\.ffn\.experts\.\d+\.w[123]\.(weight|scale)$", name):
             return []
 
@@ -757,6 +795,41 @@ class DeepseekV4Model(TextModel):
             return []
 
         return [(self._format_dsv4_tensor_name(tensor_key, bid, suffix), data_torch)]
+
+    # NextN/MTP glue tensors (no per-layer counterpart in the trunk)
+    _MTP_GLUE_MAP: dict[str, tuple[gguf.MODEL_TENSOR, str]] = {
+        "enorm.weight":      (gguf.MODEL_TENSOR.NEXTN_ENORM, ".weight"),
+        "hnorm.weight":      (gguf.MODEL_TENSOR.NEXTN_HNORM, ".weight"),
+        "norm.weight":       (gguf.MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM, ".weight"),
+        "e_proj.weight":     (gguf.MODEL_TENSOR.NEXTN_E_PROJ, ".weight"),
+        "h_proj.weight":     (gguf.MODEL_TENSOR.NEXTN_H_PROJ, ".weight"),
+        "hc_head_fn":        (gguf.MODEL_TENSOR.NEXTN_HC_HEAD_FN, ".weight"),
+        "hc_head_base":      (gguf.MODEL_TENSOR.NEXTN_HC_HEAD_BASE, ".weight"),
+        "hc_head_scale":     (gguf.MODEL_TENSOR.NEXTN_HC_HEAD_SCALE, ".weight"),
+    }
+
+    def _modify_mtp_tensor(self, data_torch: Tensor, name: str) -> Iterable[tuple[str, Tensor]]:
+        match = re.match(r"mtp\.(\d+)\.(.+)$", name)
+        if match is None:
+            raise ValueError(f"Unsupported DeepSeek-V4 MTP tensor {name!r}")
+        midx = int(match.group(1))
+        sub = match.group(2)
+        bid = self._mtp_block + midx
+
+        # routed experts are repacked in bulk by generate_extra_tensors
+        if re.match(r"ffn\.experts\.\d+\.w[123]\.(weight|scale)$", sub):
+            return []
+
+        if sub in self._MTP_GLUE_MAP:
+            key, suffix = self._MTP_GLUE_MAP[sub]
+        else:
+            # remaining MTP tensors share the trunk layer sub-names exactly
+            key, suffix = self._map_dsv4_tensor_name(f"layers.{bid}.{sub}", bid)
+
+        if key == gguf.MODEL_TENSOR.FFN_GATE_TID2EID:
+            return []
+
+        return [(self._format_dsv4_tensor_name(key, bid, suffix), data_torch)]
 
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
         del new_name, bid  # unused

@@ -980,12 +980,14 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
                  uint32_t   n_ubatch,
                  uint32_t   n_pad,
     const layer_filter_cb & filter,
-    const  layer_reuse_cb & reuse) :
+    const  layer_reuse_cb & reuse,
+                     bool   mtp_draft) :
     hparams_raw(model.hparams),
     hparams_csa(model.hparams),
     hparams_hca(model.hparams),
     hparams_lid(model.hparams),
-    n_seq_max(n_seq_max) {
+    n_seq_max(n_seq_max),
+    mtp_draft(mtp_draft) {
 
     const layer_filter_cb filter_raw = [&](int32_t il) {
         if (filter && !filter(il)) {
@@ -1207,6 +1209,12 @@ void llama_kv_cache_dsv4::clear(bool data) {
 }
 
 bool llama_kv_cache_dsv4::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    // MTP/NextN draft context: only kv_raw carries data (ratio-0 block); delegate
+    // rollback directly so speculative decoding can remove rejected draft tokens.
+    if (mtp_draft) {
+        return kv_raw->seq_rm(seq_id, p0, p1);
+    }
+
     if (p1 >= 0) {
         return false;
     }

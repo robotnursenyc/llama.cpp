@@ -435,10 +435,128 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
+// Headless per-op GPU profiler (enable with GGML_METAL_OP_PROFILE=1).
+// Runs each graph node in its own command buffer and times it via GPUEndTime-GPUStartTime,
+// accumulating by op type. Serialized so absolute times are inflated, but the RELATIVE
+// distribution shows where decode time goes. Prints once after a short warmup window.
+static enum ggml_status ggml_metal_profile_graph(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    static double t_by_op[GGML_OP_COUNT] = {0};
+    static long   n_by_op[GGML_OP_COUNT] = {0};
+    static int    prof_calls = 0;
+    static int    prof_done  = 0;
+    // per-matmul-shape breakdown (src0 weight dims -> tensor role)
+    static long   shp_a[256] = {0}, shp_b[256] = {0};
+    static int    shp_op[256] = {0};
+    static double shp_t[256]  = {0};
+    static long   shp_n[256]  = {0};
+    static int    n_shp = 0;
+
+    const int SKIP = 4;   // warmup graphs to ignore
+    const int WIN  = 24;  // graphs to accumulate over
+
+    id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+    const int accumulate = (!prof_done) && (prof_calls >= SKIP) && (prof_calls < SKIP + WIN);
+
+    // replicate ggml_metal_op's non-empty filter to map local index -> global node
+    int * lmap = (int *) malloc(sizeof(int) * (gf->n_nodes > 0 ? gf->n_nodes : 1));
+    int nmap = 0;
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        if (!ggml_op_is_empty(gf->nodes[i]->op) && !ggml_is_empty(gf->nodes[i])) {
+            lmap[nmap++] = i;
+        }
+    }
+
+    @autoreleasepool {
+        int li = 0;   // local index into the filtered node list
+        while (li < nmap) {
+            struct ggml_tensor * node = gf->nodes[lmap[li]];
+            id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+            [cb retain];
+            // full-graph range so the local index space + filter match ggml_metal_op exactly
+            ggml_metal_op_t op = ggml_metal_op_init(ctx->dev, cb, gf, 0, gf->n_nodes,
+                    ctx->use_fusion, false, -1, 0, 0);
+            int res = ggml_metal_op_encode(op, li);   // encode one (possibly fused) group at local li
+            ggml_metal_op_free(op);
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (accumulate && res > 0) {
+                double t = [cb GPUEndTime] - [cb GPUStartTime];
+                t_by_op[node->op] += t;
+                n_by_op[node->op] += 1;   // one dispatch (fused group) attributed to its leading op
+                if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0]) {
+                    long a = node->src[0]->ne[0], b = node->src[0]->ne[1];
+                    int j = -1;
+                    for (int s = 0; s < n_shp; ++s) {
+                        if (shp_a[s] == a && shp_b[s] == b && shp_op[s] == (int) node->op) { j = s; break; }
+                    }
+                    if (j < 0 && n_shp < 256) { j = n_shp++; shp_a[j] = a; shp_b[j] = b; shp_op[j] = node->op; }
+                    if (j >= 0) { shp_t[j] += t; shp_n[j] += 1; }
+                }
+            }
+            [cb release];
+            li += (res > 0 ? res : 1);
+        }
+    }
+    free(lmap);
+
+    prof_calls++;
+    if (!prof_done && prof_calls >= SKIP + WIN) {
+        prof_done = 1;
+        double total = 0;
+        for (int i = 0; i < GGML_OP_COUNT; ++i) total += t_by_op[i];
+        fprintf(stderr, "\n==== METAL OP PROFILE (%d decode graphs, serialized) ====\n", WIN);
+        fprintf(stderr, "%-28s %10s %9s %9s %7s\n", "op", "ms/graph", "n/graph", "us/disp", "pct");
+        int used[GGML_OP_COUNT] = {0};
+        for (int k = 0; k < GGML_OP_COUNT; ++k) {
+            int best = -1; double bt = 0;
+            for (int i = 0; i < GGML_OP_COUNT; ++i) {
+                if (!used[i] && t_by_op[i] > bt) { bt = t_by_op[i]; best = i; }
+            }
+            if (best < 0 || t_by_op[best] <= 0) break;
+            used[best] = 1;
+            double ms  = t_by_op[best] * 1000.0 / WIN;
+            double npg = (double) n_by_op[best] / WIN;
+            double usd = n_by_op[best] > 0 ? t_by_op[best] * 1e6 / n_by_op[best] : 0;
+            double pct = total > 0 ? 100.0 * t_by_op[best] / total : 0;
+            fprintf(stderr, "%-28s %10.3f %9.1f %9.2f %6.1f%%\n",
+                    ggml_op_name((enum ggml_op) best), ms, npg, usd, pct);
+        }
+        fprintf(stderr, "==== serialized total %.3f ms/graph, %d nodes/graph ====\n", total * 1000.0 / WIN, gf->n_nodes);
+        // matmul breakdown by weight shape (src0) -> tensor role
+        fprintf(stderr, "\n---- MATMUL by weight shape (src0 = [ne0 x ne1]) ----\n");
+        fprintf(stderr, "%-8s %16s %10s %9s %9s\n", "op", "src0 [ne0 x ne1]", "ms/graph", "n/graph", "us/disp");
+        int su[256] = {0};
+        for (int k = 0; k < n_shp; ++k) {
+            int best = -1; double bt = 0;
+            for (int s = 0; s < n_shp; ++s) { if (!su[s] && shp_t[s] > bt) { bt = shp_t[s]; best = s; } }
+            if (best < 0 || shp_t[best] <= 0) break;
+            su[best] = 1;
+            char dims[40];
+            snprintf(dims, sizeof(dims), "%ld x %ld", shp_a[best], shp_b[best]);
+            fprintf(stderr, "%-8s %16s %10.3f %9.1f %9.2f\n",
+                    ggml_op_name((enum ggml_op) shp_op[best]), dims,
+                    shp_t[best] * 1000.0 / WIN, (double) shp_n[best] / WIN,
+                    shp_n[best] > 0 ? shp_t[best] * 1e6 / shp_n[best] : 0);
+        }
+        fprintf(stderr, "\n");
+        fflush(stderr);
+    }
+
+    return GGML_STATUS_SUCCESS;
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
         return GGML_STATUS_FAILED;
+    }
+
+    {
+        static int prof = -1;
+        if (prof < 0) prof = getenv("GGML_METAL_OP_PROFILE") ? 1 : 0;
+        if (prof) {
+            return ggml_metal_profile_graph(ctx, gf);
+        }
     }
 
     // number of nodes encoded by the main thread (empirically determined)

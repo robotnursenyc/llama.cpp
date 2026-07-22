@@ -94,7 +94,8 @@ public:
                      uint32_t   n_ubatch,
                      uint32_t   n_pad,
         const layer_filter_cb & filter,
-        const  layer_reuse_cb & reuse);
+        const  layer_reuse_cb & reuse,
+                         bool   mtp_draft = false);
 
     ~llama_kv_cache_dsv4() = default;
 
@@ -148,6 +149,11 @@ private:
     llama_hparams hparams_lid;
 
     const uint32_t n_seq_max;
+
+    // MTP/NextN draft context: only the ratio-0 raw layer runs, so the compressed
+    // sub-caches stay empty and seq_rm can delegate rollback straight to kv_raw
+    // (needed for speculative decoding, which the compressed path cannot support).
+    const bool mtp_draft = false;
 
     std::unique_ptr<llama_kv_cache_iswa> kv_raw;
     std::unique_ptr<llama_kv_cache>      kv_csa;
